@@ -2053,19 +2053,17 @@ sub list_images {
 
 # Best-effort pre-allocation headroom check: refuse an allocation that
 # obviously cannot fit. Skipped whenever space cannot be read — an allocation
-# must not fail on a status-read hiccup.
+# must not fail on a status-read hiccup. In svm_scoped mode the free figure is
+# taken from _svm_scoped_space (the same accounting status() reports), so the
+# check can never refuse an allocation while pvesm shows the storage as free.
 sub _check_alloc_headroom {
     my ($api, $scfg, $need) = @_;
 
     my $free;
     if ($scfg->{svm_scoped}) {
         return if !$scfg->{svm_capacity};
-        my $prefix = _prefix($scfg);
-        my $sp = eval {
-            $api->get_svm_volume_space($prefix ? "${prefix}*" : undef);
-        };
-        return if !$sp;
-        $free = $scfg->{svm_capacity} * 1024 * 1024 * 1024 - $sp->{provisioned};
+        (undef, $free) = _svm_scoped_space($api, $scfg);
+        return if !defined($free);
     }
     else {
         my $space = eval { $api->get_aggregate_space($scfg->{aggregate}) };
@@ -2144,11 +2142,20 @@ sub status {
         : (0, 0, 0, 0);
 }
 
-# status() for svm_scoped mode: total is the configured svm_capacity (GiB) if
-# set, otherwise the sum of provisioned volume sizes; used/free come from the
-# SVM's volumes. A logical view — physical aggregate capacity is governed on
-# the ONTAP side, which an SVM-scoped account cannot (and should not) see.
-sub _svm_scoped_status {
+# Space accounting for an svm_scoped storage, derived from the SVM's own
+# volumes. Single source of truth for both status() and the pre-allocation
+# headroom check so the two can never diverge — a divergence (status measured
+# used, the check measured provisioned) once made pvesm report a storage as
+# free while every allocation was refused with a negative "available".
+# Returns ($total, $free, $used) in bytes, or an empty list if space cannot be
+# read.
+#
+# free is measured against *used*, not provisioned: with thin namespaces and
+# FlexVol autosize the sum of provisioned volume sizes far exceeds real
+# consumption by design, so gating on provisioned defeats thin provisioning and
+# can even go negative. total follows svm_capacity (a logical cap) when set,
+# else the provisioned sum; free is total - used, clamped >= 0.
+sub _svm_scoped_space {
     my ($api, $scfg) = @_;
 
     my $prefix = _prefix($scfg);
@@ -2158,7 +2165,7 @@ sub _svm_scoped_status {
             sub { $api->get_svm_volume_space($prefix ? "${prefix}*" : undef) },
         );
     };
-    return (0, 0, 0, 0) if $@ || !$sp;
+    return if $@ || !$sp;
 
     my $used = $sp->{used};
     my $total =
@@ -2167,7 +2174,20 @@ sub _svm_scoped_status {
         : $sp->{provisioned};
     $total = $used if $total < $used;
 
-    return ($total, $total - $used, $used, 1);
+    return ($total, $total - $used, $used);
+}
+
+# status() for svm_scoped mode: total is the configured svm_capacity (GiB) if
+# set, otherwise the sum of provisioned volume sizes; used/free come from the
+# SVM's volumes. A logical view — physical aggregate capacity is governed on
+# the ONTAP side, which an SVM-scoped account cannot (and should not) see.
+sub _svm_scoped_status {
+    my ($api, $scfg) = @_;
+
+    my ($total, $free, $used) = _svm_scoped_space($api, $scfg);
+    return (0, 0, 0, 0) if !defined($total);
+
+    return ($total, $free, $used, 1);
 }
 
 # Hourly, best-effort sweep for objects stranded by an interrupted operation

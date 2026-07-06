@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.3-3] - 2026-07-06
+
+### Fixed
+
+- **svm_scoped allocations no longer fail with a spurious "not enough space".**
+  The pre-allocation headroom check (`_check_alloc_headroom`) measured free
+  space in `svm_scoped` mode as `svm_capacity − provisioned` (the sum of every
+  FlexVol's *allocated size*, ~1.05× its namespace), whereas `status()` measured
+  it from *used* space. Because thin namespaces with FlexVol autosize provision
+  far more than they consume, the provisioned sum could exceed `svm_capacity` and
+  the check refused **every** allocation — including a 21 MiB EFI disk —
+  reporting a nonsensical negative `available` (e.g. `-8411402174464`), while
+  `pvesm status` still showed the storage as mostly free. Both paths now share a
+  single accounting helper (`_svm_scoped_space`) that measures free against
+  `used` and clamps it to `>= 0`, so the allocation check and `status()` can
+  never diverge again. Cluster-scoped storages are unchanged (they still gate on
+  the real physical aggregate free).
+
 ## [1.3-2] - 2026-06-16
 
 ### Fixed
