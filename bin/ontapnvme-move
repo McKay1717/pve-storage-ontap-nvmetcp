@@ -1,14 +1,15 @@
 #!/usr/bin/perl
 
-# ontapnvme-move — copy-less disk move between two ontapnvme storages on the
+# ontapnvme-move - copy-less disk move between two ontapnvme storages on the
 # same ONTAP SVM (different storage_prefix, typically different aggregates).
 #
 # Instead of PVE's block copy (which loses ONTAP snapshots and FlexClone
 # lineage), the disk's FlexVol is renamed to the target storage's prefix, its
-# consistency-group membership and snapshot/QoS settings are moved, and ONTAP
-# `volume move` relocates the data to the target aggregate in the background
-# (non-disruptively; requires cluster-scoped ONTAP credentials — SVM-scoped
-# storages get the ownership handoff only, with a warning).
+# namespace mapped to the target storage's NVMe subsystem when that is another
+# one, its consistency-group membership and snapshot/QoS settings are moved,
+# and ONTAP `volume move` relocates the data to the target aggregate in the
+# background (non-disruptively; requires cluster-scoped ONTAP credentials -
+# SVM-scoped storages get the ownership handoff only, with a warning).
 #
 
 use strict;
@@ -18,12 +19,13 @@ use Getopt::Long;
 
 use PVE::QemuConfig;
 use PVE::QemuServer;
+use PVE::SafeSyslog ();
+use Sys::Syslog ();
 use PVE::Storage;
 
 use PVE::Storage::Custom::OntapNvmeTcpPlugin;
 
-sub usage {
-    die <<"EOF";
+my $usage = <<"EOF";
 usage: ontapnvme-move <vmid> <disk> <target-storage> [--no-relocate]
 
   <vmid>            VM owning the disk (config must be on this node)
@@ -32,15 +34,23 @@ usage: ontapnvme-move <vmid> <disk> <target-storage> [--no-relocate]
   --no-relocate     hand the disk over without moving its data to the
                     target storage's aggregate
 
-The VM must be stopped: the handoff rewrites its config (including snapshot
-sections). ONTAP snapshots, FlexClone lineage and the namespace identity are
-preserved — nothing is copied.
+The VM must be stopped and not locked: the handoff rewrites its config
+(including snapshot sections), under the VM's config lock. ONTAP snapshots,
+FlexClone lineage and the namespace identity are preserved - nothing is
+copied.
 EOF
-}
 
-my $no_relocate = 0;
-GetOptions('no-relocate' => \$no_relocate, 'help|h' => sub { usage() })
+sub usage { die $usage }
+
+# --help is answered after GetOptions: a die in an option handler is caught,
+# warned and counted as a bad option, which printed the text twice and failed
+my ($no_relocate, $help) = (0, 0);
+GetOptions('no-relocate' => \$no_relocate, 'help|h' => \$help)
     or usage();
+if ($help) {
+    print $usage;
+    exit 0;
+}
 my ($vmid, $disk, $target) = @ARGV;
 usage() if !defined($vmid) || !defined($disk) || !defined($target) || @ARGV > 3;
 die "invalid vmid '$vmid'\n" if $vmid !~ /^[0-9]+$/;
@@ -49,61 +59,155 @@ my $storecfg = PVE::Storage::config();
 my $dst_scfg = PVE::Storage::storage_config($storecfg, $target);
 die "target storage '$target' is not an ontapnvme storage\n"
     if ($dst_scfg->{type} // '') ne 'ontapnvme';
+# as qm move-disk: the VM config stays on this node, and a disk on a storage
+# disabled or not available here neither starts nor migrates from here
+PVE::Storage::storage_check_enabled($storecfg, $target);
 
-my $conf = PVE::QemuConfig->load_config($vmid);
-die "VM $vmid is running — stop it first (the handoff rewrites its config)\n"
-    if PVE::QemuServer::check_running($vmid);
+my ($volid, $newvolid, $res, $sig, $begun);
 
-my $value = $conf->{$disk}
-    or die "disk '$disk' not found in VM $vmid config\n";
-my ($volid) = split(/,/, $value);
-my ($src_storeid, $volname) = PVE::Storage::parse_volume_id($volid);
-die "disk '$disk' ($volid) is already on storage '$target'\n"
-    if $src_storeid eq $target;
-my $src_scfg = PVE::Storage::storage_config($storecfg, $src_storeid);
-die "source storage '$src_storeid' is not an ontapnvme storage\n"
-    if ($src_scfg->{type} // '') ne 'ontapnvme';
+# The outcome goes to the journal as well (journalctl -t ontapnvme-move):
+# the helper runs in no task, and with its terminal gone (an SSH session
+# dropped) its messages go nowhere, so that a handoff stopped half-way would
+# show in nothing on the node but the VM's config. openlog() only names the
+# tag; a node without a syslog socket costs the lines, not a warning.
+Sys::Syslog::openlog('ontapnvme-move', 'pid', 'daemon');
 
-print "handing off $volid to storage '$target'"
-    . ($no_relocate ? " (data relocation skipped)" : "") . " ...\n";
+sub journal {
+    my ($level, $text) = @_;
 
-my $res = PVE::Storage::Custom::OntapNvmeTcpPlugin->ontap_handoff_volume(
-    $src_storeid, $src_scfg, $target, $dst_scfg, $volname,
-    $no_relocate ? 0 : 1,
-);
+    $text =~ s/\s+/ /g;
+    $text =~ s/ \z//;
+    PVE::SafeSyslog::syslog($level, '%s', $text);
+}
 
-my $newvolid = "$target:$res->{volname}";
+# The VM's config lock is held from the checks to the config rewrite: qm
+# start, migrate, snapshot, rollback, clone and destroy, and a backup setting
+# its lock, take it too, so none of them can run between the checks and the
+# rewrite, nor in the middle of the ONTAP side; they wait, then fail with
+# "can't lock file". A lock they left in the config is refused up front.
+my $locked = sub {
+    my $conf = PVE::QemuConfig->load_config($vmid);
+    PVE::QemuConfig->check_lock($conf);
+    die "VM $vmid is running - stop it first (the handoff rewrites its config)\n"
+        if PVE::QemuServer::check_running($vmid);
 
-PVE::QemuConfig->lock_config(
-    $vmid,
-    sub {
-        my $c = PVE::QemuConfig->load_config($vmid);
-        die "VM $vmid started during the handoff — ONTAP side is done;"
-            . " stop the VM and re-run ontapnvme-move to finish the config"
-            . " rewrite\n"
-            if PVE::QemuServer::check_running($vmid);
+    my $value = $conf->{$disk}
+        or die "disk '$disk' not found in VM $vmid config\n";
+    ($volid) = split(/,/, $value);
+    my ($src_storeid, $volname) = PVE::Storage::parse_volume_id($volid);
+    die "disk '$disk' ($volid) is already on storage '$target'\n"
+        if $src_storeid eq $target;
+    my $src_scfg = PVE::Storage::storage_config($storecfg, $src_storeid);
+    die "source storage '$src_storeid' is not an ontapnvme storage\n"
+        if ($src_scfg->{type} // '') ne 'ontapnvme';
 
-        # the volid may appear as a drive value head (drive options follow
-        # after a comma), or stand alone (unusedN, vmstate) — in the live
-        # config, in pending changes and in every snapshot section
-        my $rewrite = sub {
-            my ($h) = @_;
-            for my $k (keys %$h) {
-                next if ref($h->{$k});
-                $h->{$k} =~ s/^\Q$volid\E(?=$|,)/$newvolid/;
-            }
-        };
-        $rewrite->($c);
-        $rewrite->($c->{pending}) if $c->{pending};
-        if ($c->{snapshots}) {
-            $rewrite->($c->{snapshots}{$_}) for keys %{$c->{snapshots}};
+    print "handing off $volid to storage '$target'"
+        . ($no_relocate ? " (data relocation skipped)" : "") . " ...\n";
+
+    # From here to the config rewrite, a run that stops can leave the VM
+    # config naming a volume ONTAP no longer has, and nothing says so. A
+    # signal to stop (Ctrl-C, kill) is noted and the run goes on to its
+    # end: the ONTAP side runs under a cluster lock, whose wait and work
+    # are bounded (60 s each), in up to three periods of it when ONTAP is
+    # slow. A lost terminal (an SSH session dropped) does not stop it
+    # either; its output then goes nowhere. A handler that died instead
+    # would end in the plugin's evals, some of which only warn. Handlers,
+    # not 'IGNORE', which nvme-cli would inherit.
+    local $SIG{INT} = local $SIG{TERM} = local $SIG{QUIT} = sub {
+        $sig //= $_[0];
+        print STDERR "got SIG$_[0]: the handoff goes on to its end, which must not"
+            . " stop half-way\n";
+    };
+    # nothing printed: the terminal or pipe it would go to is gone
+    local $SIG{HUP} = local $SIG{PIPE} = sub { $sig //= $_[0] };
+    # Ctrl-Z would suspend the run with its locks held, while the
+    # cluster lock's alarm (60 s of work) goes on counting: resumed
+    # later (fg, or the SIGCONT a lost terminal sends), the run would
+    # end at once wherever it was. Ignored rather than noted: Ctrl-Z
+    # stops the whole foreground job, nvme-cli included, which inherits
+    # the ignored signal and has no use for it.
+    local $SIG{TSTP} = 'IGNORE';
+
+    # What the plugin warns of (a handoff that goes on in another lock
+    # period, a volume move not started) goes to the journal as well, as the
+    # outcome does: with the terminal gone, it would show nowhere.
+    my $warn_on = $SIG{__WARN__};
+    local $SIG{__WARN__} = sub {
+        my ($text) = @_;
+        journal('warning', "VM $vmid $disk: $text");
+        return $warn_on->($text) if ref($warn_on) eq 'CODE';
+        print STDERR $text;
+    };
+
+    $res = PVE::Storage::Custom::OntapNvmeTcpPlugin->ontap_handoff_volume(
+        $src_storeid, $src_scfg, $target, $dst_scfg, $volname,
+        $no_relocate ? 0 : 1, \$begun,
+    );
+
+    $newvolid = "$target:$res->{volname}";
+
+    # the handoff dies unless the namespace is mapped to the target
+    # storage's subsystem, which the nodes of the target storage see it
+    # through
+    print "namespace moved from subsystem '$res->{remapped_from}' to"
+        . " '$res->{subsystem}'\n"
+        if defined($res->{remapped_from});
+
+    # said before the config rewrite, which a failure would not reach: a
+    # move under way goes on, whatever happens to the rewrite
+    my $aggr = $dst_scfg->{aggregate};
+    my %relocation = (
+        started => "ONTAP volume move to aggregate '$aggr' is running in the background"
+            . " (non-disruptive)",
+        under_way => "ONTAP volume move to aggregate '$aggr' was under way already (state"
+            . " '" . ($res->{move_state} // '') . "'): it goes on in the background",
+        waiting => "ONTAP volume move to aggregate '$aggr' was under way already, and waits"
+            . " on ONTAP (see the warning above)",
+        done => "data is already on aggregate '$aggr'",
+        skipped => "no volume move requested (--no-relocate)",
+        not_started => "data was not relocated to aggregate '$aggr' (see the warning above)",
+        unknown => "whether a volume move to aggregate '$aggr' is under way is unknown (see"
+            . " the warning above)",
+    );
+    print "$relocation{$res->{relocation}}\n";
+
+    # the volid may appear as a drive value head (drive options follow
+    # after a comma), or stand alone (unusedN, vmstate) - in the live
+    # config, in pending changes and in every snapshot section
+    my $rewrite = sub {
+        my ($h) = @_;
+        for my $k (keys %$h) {
+            next if ref($h->{$k});
+            $h->{$k} =~ s/^\Q$volid\E(?=$|,)/$newvolid/;
         }
-        PVE::QemuConfig->write_config($vmid, $c);
-    },
-);
+    };
+    eval {
+        $rewrite->($conf);
+        $rewrite->($conf->{pending}) if $conf->{pending};
+        if ($conf->{snapshots}) {
+            $rewrite->($conf->{snapshots}{$_}) for keys %{$conf->{snapshots}};
+        }
+        PVE::QemuConfig->write_config($vmid, $conf);
+    };
+    die $@ . "ONTAP has already handed '$volid' over to storage '$target', while"
+        . " VM ${vmid}'s config still names it: fix the cause, then run the same"
+        . " ontapnvme-move again, which finishes the config rewrite\n"
+        if $@;
+};
+my $done = eval { PVE::QemuConfig->lock_config($vmid, $locked); 1 };
+if (!$done) {
+    my $err = $@ || "unknown error\n";
+    # only once the handoff had begun (the plugin says when): a refusal
+    # before it changed nothing, and that of a disk already on the target
+    # follows a handoff that did complete
+    journal('err', "handoff of VM $vmid $disk to storage '$target' did not complete: $err")
+        if $begun;
+    # "the handoff goes on to its end" was said, and it did not get there
+    warn "the handoff did not stop for SIG$sig, it went on and failed for another reason:\n"
+        if $sig;
+    die $err;
+}
 
 print "VM config updated: $volid -> $newvolid\n";
-print $res->{relocating}
-    ? "ONTAP volume move to aggregate '$dst_scfg->{aggregate}' is running in"
-        . " the background (non-disruptive)\n"
-    : "data was not relocated and remains on the source aggregate\n";
+journal('info', "VM $vmid $disk handed off, config updated: $volid -> $newvolid");
+warn "interrupted (SIG$sig) during the handoff, which completed anyway\n" if $sig;
