@@ -1,0 +1,55 @@
+#!/usr/bin/perl
+
+# ontapnvme-tls-key - load an ontapnvme storage's NVMe/TCP-TLS PSK into this
+# node's kernel keyring (.nvme), for its host NQN and the subsystem's NQN, as
+# the storage's activation does once the ONTAP management API tells it that
+# NQN: by hand, while the API does not answer (at boot, before the storage
+# network is up). The plugin derives the TLS PSK from the configured one as
+# the NVMe/TCP specification says (RFC 8446's HKDF-Expand-Label), which the
+# libnvme of Debian 13 does not: do not load it with nvme-cli there.
+
+use strict;
+use warnings;
+
+my $usage = <<"EOF_USAGE";
+usage: ontapnvme-tls-key <storage> <subsystem NQN>
+
+  <storage>        ontapnvme storage with nvme_tls and nvme_tls_psk
+  <subsystem NQN>  NQN of the storage's NVMe subsystem on ONTAP
+                   ('vserver nvme subsystem show -vserver <svm>
+                   -subsystem <name> -fields target-nqn')
+
+Loads the storage's TLS PSK into the .nvme keyring for this node's host NQN
+and that subsystem, unless it is there already. Leaves alone, and says, a
+key of another PSK for them (a PSK change applied node by node), and
+replaces the key an earlier release had nvme-cli load from this PSK, which
+ONTAP refuses. Prints the key's serial and identity, never the key. Runs as
+root.
+
+Exit codes: 0 the key is loaded, 1 an error, 2 a usage error, 3 a key of
+another PSK kept it out.
+EOF_USAGE
+
+if (@ARGV == 1 && $ARGV[0] =~ /\A(?:-h|--help)\z/) {
+    print $usage;
+    exit(0);
+}
+if (@ARGV != 2 || grep { /\A-/ } @ARGV) {
+    print STDERR $usage;
+    exit(2);
+}
+# the storage's PSK is in /etc/pve/priv, and the .nvme keyring is root's
+if ($> != 0) {
+    print STDERR "ontapnvme-tls-key: run it as root\n";
+    exit(1);
+}
+
+require PVE::Storage;
+require PVE::Storage::Custom::OntapNvmeTcpPlugin;
+
+my $rc = eval { PVE::Storage::Custom::OntapNvmeTcpPlugin::tls_key_cli(@ARGV) };
+if (my $err = $@) {
+    print STDERR "ontapnvme-tls-key: $err";
+    exit(1);
+}
+exit($rc);
