@@ -1,6 +1,6 @@
 PACKAGE = pve-storage-ontap-nvmetcp
-VERSION = 1.3
-PKGREL = 3
+VERSION = 1.4
+PKGREL = 8
 ARCH = all
 
 DESTDIR =

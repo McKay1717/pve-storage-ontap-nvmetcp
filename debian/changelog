@@ -1,3 +1,305 @@
+pve-storage-ontap-nvmetcp (1.4-8) stable; urgency=medium
+
+  * security: a VM state volume name is taken only with letters, digits,
+    '_' and '-' after vm-N-state-, and the REST client refuses ONTAP query
+    operators in a lookup by name and takes only the record of the very
+    name asked for: a user allowed to edit a VM's disks could attach a
+    crafted name that reached other volumes of the SVM.
+  * security: only root@pam may change a storage's ONTAP account
+    (username); a new storage no longer inherits the NVMe secret files a
+    storage of the same ID left behind.
+  * fix: a create ONTAP said done takes the volume of its name only with
+    the create's mark; a linked clone reads the volume of its namespace's
+    place by UUID; a rollback deletes no volume it knows neither by UUID
+    nor by mark, and takes out of a consistency group only the member that
+    is the volume it made (by UUID, where ONTAP shows the member's).
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Sat, 21 Nov 2026 13:28:42 +0000
+
+pve-storage-ontap-nvmetcp (1.4-7) stable; urgency=medium
+
+  * fix: a failed or unconfirmed disk creation could take or delete
+    another's volume of the same name (a linked clone whose reply was lost,
+    a create an SVM-scoped account could not follow, a rollback's second
+    attempt), and a rollback could delete or unmap a namespace another
+    storage had put in the volume it made. Each volume a create makes
+    carries the create's mark as its ONTAP comment; one whose UUID is not
+    known is used or deleted only with it. Rollbacks delete the operation's
+    namespace only, after listing what is inside right before the delete.
+  * fix: a linked clone maps only the namespace ONTAP made in it, never one
+    mapped already.
+  * change: a create rollback says what became of the volume, and how to
+    tell it by its mark. Storages that share a storage_prefix on one SVM
+    should all run this version.
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Wed, 18 Nov 2026 13:53:12 +0000
+
+pve-storage-ontap-nvmetcp (1.4-6) stable; urgency=medium
+
+  * fix: NVMe/TCP-TLS: ONTAP refused the key nvme-cli 2.13 loaded ('binder
+    does not verify'): libnvme 1.13 derives the TLS PSK with an encoding of
+    HKDF-Expand-Label that does not follow RFC 8446. The plugin derives it
+    as the NVMe/TCP specification says and adds it to the .nvme keyring
+    with keyctl, the key on standard input; the key an earlier release had
+    nvme-cli load is replaced at the next activation. A TLS connect names
+    the configured PSK's key. keyutils is now a dependency.
+  * change: older TLS keys are revoked by their serial with keyctl, in a
+    session that holds .nvme; only the keys listed before the new one was
+    loaded. nvme-cli no longer loads nor revokes TLS keys.
+  * new: ontapnvme-tls-key <storage> <subsystem NQN> loads the key by hand
+    (at boot, before the management API answers).
+  * docs: the TLS section of the README; TESTING.md section 9, steps 2, 7,
+    10 and 11 (the key the plugin derives).
+  * Nothing changes for a storage without TLS. Not yet run on the lab.
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Tue, 17 Nov 2026 08:50:31 +0000
+
+pve-storage-ontap-nvmetcp (1.4-5) stable; urgency=medium
+
+  * Fixes from the lab run of 1.4-4, and from its runs of T9 and D5 under
+    1.4-3. Install it instead of 1.4-4.
+  * fix: a disk creation that failed on a loaded array (a FlexVol create
+    that outlived the allocation's time) left the volume ONTAP finished
+    later, and PVE's delete of the disks made before could leave one back
+    online, with advice to rejoin a consistency group ONTAP had deleted.
+    The create is followed within the rollback's time and the volume it
+    made deleted, or named with the 'pvesm free' that removes it; only a
+    volume shown to be the create's is deleted. Once a volume is offline,
+    its delete goes out with the time left. A consistency group ONTAP
+    deleted with its last volume is said to be gone.
+  * fix: an explicit disk name that a volume already has is refused before
+    the create.
+  * fix: a node its subsystem refused (DH-HMAC-CHAP) was said to be offered
+    no path by the discovery.
+  * fix: the warning about a node's host entry was muted for an hour per
+    storage, whatever the entry lacked; it is muted per thing lacked now.
+  * fix: a TLS storage's activation before the management API answers
+    named its subsystem '<subsystem NQN>'.
+  * fix: the command given to revoke an older TLS key by hand failed with
+    'Permission denied'; it links the .nvme keyring to a session keyring.
+  * docs: NVMe/TCP-TLS on PVE 9.2 with libnvme 1.13 (ONTAP: 'binder does
+    not verify'); ONTAP's audit log keeps the TLS PSK in clear; why a
+    fstrim frees from all to half (ONTAP's 510-block units); revoking a key
+    by hand (TESTING.md section 9, step 10).
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Tue, 17 Nov 2026 03:52:15 +0100
+
+pve-storage-ontap-nvmetcp (1.4-4) stable; urgency=medium
+
+  * Fixes from the lab run of 1.4-3, most of them seen on an array slowed
+    down by its nightly load. Install it instead of 1.4-3.
+  * fix: a snapshot rollback failed when ONTAP took longer for the restore
+    than the VM's lock lasts (a minute, for a second on an idle array), and
+    PVE left the VM locked for a restore that ONTAP completed. The restore
+    is now followed after the lock, for ten minutes; stopping the task ends
+    the wait at once.
+  * fix: the VM that a rollback to a snapshot with RAM state starts did not
+    find its disks, which ONTAP has offline while it restores. The rollback
+    of a disk now returns once its namespace is online again.
+  * fix: a VM start that found no device blamed nvme-cli's NetApp plugin
+    whatever 'nvme netapp ontapdevices' had failed with. The message tells
+    a command that ran out of time from one that failed; the command gets
+    30 s, and a management API that is only slow is asked once more.
+  * fix: a delete was refused because an LVM scan of the host (the vgs of
+    pvestatd) had the disk's device open.
+  * fix: ontapnvme-move journals its warnings too (a second lock period),
+    which only went to a terminal that may be gone.
+  * fix: an allocation while the management API cannot be reached said
+    that ONTAP's time budget was exhausted; it says that the API cannot be
+    reached, after 10 s.
+  * fix: a task stopped by hand (the GUI's Stop) could be taken for an
+    ONTAP that does not answer, and go on; an abort ends the operation now.
+    A disk creation stopped once its volume exists on ONTAP deletes it.
+  * fix: pvestatd logged that the NVMe/TCP portals were unknown without
+    naming the storage; the errors and warnings of the portal discovery
+    name it.
+  * docs: host LVM at the end of a large copy; RAM-state volume names in
+    the content list; how long the kernel keeps controllers without a path;
+    TESTING.md sections 2 and 5.
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Mon, 16 Nov 2026 11:05:48 +0100
+
+pve-storage-ontap-nvmetcp (1.4-3) stable; urgency=medium
+
+  * More fixes from the first lab run of docs/TESTING.md (see 1.4-2), and
+    from a review of 1.4-2. Install it instead of 1.4-1 or 1.4-2.
+  * fix: ontapnvme-move could stop half-way on a slow ONTAP, the volume
+    renamed and the VM's config still naming it on the source storage. The
+    handoff now goes on by itself under a new lock, up to three times, but
+    not beside a request ONTAP may still be carrying out; the join of the
+    target's consistency group is no longer left out for want of time. The
+    helper writes its outcome to the journal (tag ontapnvme-move).
+  * fix: an EFI disk keeps the size of its variables again (128 or
+    528 KiB). The 4 MiB of 1.4-2 could not be the target of a move or a
+    clone of a running VM whose machine version is older than 10.0. A TPM
+    state keeps its 4 MiB.
+  * fix: no warning came before a volume whose autosize is off was full:
+    it is now measured against its own space, and warned about when its
+    snapshots hold more than their reserve. Only the storage's own volumes
+    are looked at. The warning and the autosize option no longer say that
+    ONTAP takes the namespace offline: on ONTAP 9.18.1 it refuses the
+    writes and the VM gets I/O errors.
+  * change: an API that cannot be reached is said without LWP's repeat and
+    source line.
+  * docs: README TRIM section rewritten from lab measurements; what a full
+    volume did on the lab; pvesm free exits 0 on a refused delete;
+    TESTING.md sections 8, 11 and 12; role refusals come with a 403;
+    operations at a time on a storage.
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Sun, 15 Nov 2026 21:52:24 +0100
+
+pve-storage-ontap-nvmetcp (1.4-2) stable; urgency=medium
+
+  * Fixes for what the first lab run of docs/TESTING.md found in 1.4-1. The
+    upgrade notes of 1.4-1 in CHANGELOG.md apply to an upgrade from 1.3-x.
+  * fix: a namespace has 4 MiB at least. A TPM state restored from the
+    backup of a directory storage got a namespace of a few KiB, which swtpm
+    cannot grow: the state was lost at the VM's first stop and a new TPM
+    made at the next start, with nothing logged. An EFI disk gets 4 MiB
+    too, as on LVM.
+  * fix: messages hold ASCII only. PVE cut the last bytes of a task error
+    that had an em dash, and showed the dash garbled, in the output of qm,
+    in the task log and in the GUI's task list.
+  * fix: pvesm remove deletes the storage's files under /run/ontapnvme on
+    the node it runs on; a failed LIF discovery names its cause instead of
+    advising to set ontap_portal.
+  * change: the warnings of a rollback that deleted newer ONTAP snapshots
+    PVE did not take, or that restored the disks one by one, end the task
+    with WARNINGS instead of OK.
+  * docs: TESTING.md corrected where it could not be run as written
+    (snapshot names, sizes, --purge); README: enabling NVMe on an SVM made
+    on the ONTAP CLI.
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Sun, 15 Nov 2026 12:00:00 +0100
+
+pve-storage-ontap-nvmetcp (1.4-1) stable; urgency=medium
+
+  * Correctness and operability release. Read the upgrade notes of 1.4-1 in
+    CHANGELOG.md before installing: several operations are now refused that
+    earlier releases allowed. Needs libpve-storage-perl >= 9.0.2.
+  * fix: rollback to a snapshot that is not the newest PVE snapshot is
+    refused, as on ZFS; the ONTAP restore deleted the newer snapshots while
+    PVE kept listing them. A VM's consistency group is restored once per
+    rollback, not once per disk.
+  * fix: clones from a snapshot (qm clone --snapname, full or linked) are
+    refused up front; a full clone copied the live disk instead.
+  * fix: qm snapshot refuses a name whose pve_snap_<name> is a leftover on
+    ONTAP instead of recording that older state; a CG reported without
+    members is no longer purged while the VM still has disks.
+  * fix: RAM-state volumes and cloud-init drives stay out of consistency
+    groups, where they blocked rollbacks. Ones an earlier release put in a
+    CG stay members: a rollback to a snapshot that does not cover them (or
+    that covers a volume removed since, or whose CG restore ONTAP refuses)
+    restores each disk from its own copy of the snapshot; the CG's
+    membership is never changed to roll back. What makes a CG rollback
+    impossible is refused before PVE stops the VM.
+  * fix: deleted disks are parked in the recovery queue with their namespace,
+    so they can be recovered (1.3-1 parked an empty FlexVol); a delete ONTAP
+    refuses leaves the disk usable. Deleting is refused while the disk is in
+    use on this node; idle guest LVM volumes the host activated on it are
+    taken down first. On ONTAP before 9.12, a delete refused for its force
+    argument (force_delete 1, fleecing images, a failed allocation's
+    clean-up) is sent again without it: the volume then waits in the
+    recovery queue, which is said with the command that purges it.
+  * fix: VMs can start, migrate in and be recovered by HA during a
+    management-API outage on nodes still connected to the subsystem, as 1.3-1
+    claimed but did not do: devices are found in-band (nvme netapp
+    ontapdevices), sizes from the node's device.
+  * fix: bidirectional DH-HMAC-CHAP and NVMe/TCP-TLS connect each portal to
+    the subsystem by NQN with 'nvme connect' (connect-all never took
+    --dhchap-ctrl-secret, and its TLS discovery had no PSK); the TLS PSK is
+    loaded with 'nvme check-tls-key --identity 1 --insert' (gen-tls-key
+    --psk does not exist; NetApp's host documentation says ONTAP does not
+    support identity version 0), with 'nvme keys insert-tls-psk' under
+    nvme-cli 3, and the pre-flight checks for a root-owned PSK of this host
+    and subsystem. pvesm add and set refuse nvme_tls without nvme_tls_psk,
+    which connected without TLS; a storage set so before keeps the earlier
+    pre-flight.
+  * fix: a disk's device is no longer answered from a stale per-process
+    name cache (inherited by forked tasks), which could hand a VM another
+    VM's disk after a reassign; activation always resolves the name again.
+  * changed: activation never removes an existing host entry (a missing one
+    is still added); a changed NVMe secret or PSK is applied node by node
+    (README procedure) and pvesm set warns. Successful activation checks
+    are kept 10 min in /run/ontapnvme, and their REST calls are bounded
+    (10 s each, 20 s in all).
+  * fix: namespaces are created at the requested size (4 KiB granularity), so
+    .vma restores of OVMF/TPM VMs fit; 20 MiB is the FlexVol minimum only,
+    existing disks are unchanged. Resize grows the FlexVol first, never
+    shrinks, and waits for the node to see the new size.
+  * fix: lost NVMe/TCP paths are reconnected per portal, by subsystem NQN, at
+    most once a minute; portal lists follow config changes and are refreshed
+    every 10 min; a missing namespace triggers nvme ns-rescan; connect errors
+    are reported with nvme-cli's message.
+  * fix: writes ask ONTAP to answer within 30 s and follow its job for up to
+    120 s, instead of failing at 30 s while ONTAP completed them; REST calls
+    under pmxcfs locks stop before the 60 s alarm; an allocation rollback
+    that cannot be verified says so.
+  * fix: path() answers for volumes without a device, so pvesm free, qm
+    rescan and qm destroy work for them; activate_volume fails loudly.
+  * fix: backup fleecing onto the storage; rename_volume keeps a linked
+    clone's base; another VMID's disk name is refused; FlexVols without a
+    namespace no longer block new disk names; post-create lookups are
+    retried; volume_size_info is bounded and fails on a missing namespace.
+  * fix: pvesm set --snapshot_policy/--snapshot_autodelete no longer holds
+    the storage.cfg lock for minutes: 20 s inline, the rest by pvestatd.
+  * fix: ontapnvme-move maps the namespace to the target storage's subsystem
+    when it differs, holds the VM's config lock throughout, and refuses a
+    locked VM and a target storage disabled or not available on the node.
+    Run again, it no longer requests a volume move under way or done;
+    Ctrl-C, Ctrl-Z or a lost terminal no longer stops a handoff half-way.
+  * changed: storage_prefix is fixed; mgmt_ip and username can be changed,
+    checked on ONTAP first (see security). pvesm add checks the prefix (a
+    second storage with it on the SVM is refused), the aggregate, an mgmt_ip
+    host name and the NVMe secret format.
+  * changed: REST errors name the method, path, ONTAP's message and code;
+    a role refusal (code 6) names the role path to grant; redirects and
+    non-JSON replies are errors; pvesm remove keeps the credentials when
+    ONTAP refuses the account; a failed pvesm add leaves no secret files.
+  * changed: one kept-alive HTTPS connection per storage and process, never
+    shared across fork; a GET that failed before any reply is retried once;
+    a request ONTAP turns away as too busy (429, or 503 code 7 for a GET)
+    is sent again twice, except under a time limit. Requests carry
+    X-Dot-Client-App.
+  * fix: disk operations started together on the storage no longer fail
+    with "got lock request timeout": the plugin waits up to 90 s for PVE's
+    storage lock instead of 10 s.
+  * fix: pvesm set refuses an NVMe secret, the TLS PSK or the password both
+    given and deleted, which saved the secret and then removed its file.
+  * changed: the stranded-object sweep, the shared-prefix search and the
+    autosize sweep run from status() once per node, not on VM starts. New
+    hourly warnings: aggregate or svm_capacity 90% used, NVMe/TCP LIFs on one
+    HA node, missing paths, no live path for a minute, native NVMe multipath
+    off.
+  * feat: debug 3 logs every ONTAP REST request (never a query string,
+    header or body).
+  * fix: coexists with storage plugins that also define debug or
+    nvme_dhchap_* with the same type; reports storage APIVER 16.
+  * security: a new mgmt_ip, or verify_ssl turned off, needs the storage's
+    current password with the change (--password) unless root@pam makes
+    it, so that a user with Datastore.Allocate cannot have the stored
+    password or the NVMe secrets sent to a host of their choice; a wrong
+    one is logged, and after 5 within 15 minutes the node compares none
+    for a while. Only root@pam can save a password ONTAP could not check.
+    More secrets redacted (--keydata, --tls-key, DHHC-1 and NVMeTLSkey-1
+    keys echoed by nvme-cli); TLS session never shared with a forked
+    worker.
+  * fix: pvesm set --delete of an NVMe secret or the TLS PSK removes its file
+    on storage API 12 too (PVE 9.0 with libpve-storage-perl before 9.0.16);
+    a file left by an earlier delete has to be removed by hand.
+  * changed: install/upgrade reloads the PVE daemons through the
+    pve-api-updates trigger instead of restarting pvedaemon/pvestatd (which
+    killed running tasks); postinst fails when PVE::Storage no longer loads
+    the type; explicit HTTPS/HTTP Perl dependencies, Suggests: ktls-utils;
+    the package's files are root:root whoever runs make deb, and postinst
+    gives back to root the directories an earlier package left to the uid of
+    its builder (dpkg does not change an existing directory).
+  * tests and docs: unit test suite ('make test'), lab test plan
+    (docs/TESTING.md, not yet run for this release), README and SECURITY.md
+    brought up to date.
+
+ -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Thu, 08 Oct 2026 12:00:00 +0200
+
 pve-storage-ontap-nvmetcp (1.3-3) stable; urgency=medium
 
   * fix: svm_scoped allocations no longer fail with a bogus "not enough space
@@ -6,7 +308,7 @@ pve-storage-ontap-nvmetcp (1.3-3) stable; urgency=medium
     (the sum of each FlexVol's size, ~1.05x its namespace) while status()
     measured it from *used* space. With thin namespaces and FlexVol autosize the
     provisioned sum far exceeds real usage, so the check refused every
-    allocation — even a 21 MiB EFI disk — and reported a negative "available",
+    allocation - even a 21 MiB EFI disk - and reported a negative "available",
     while pvesm status still showed the storage as mostly free. Both paths now
     share one accounting helper (_svm_scoped_space) measured against used and
     clamped >= 0, so the check and status can never diverge. Cluster-scoped
@@ -21,8 +323,8 @@ pve-storage-ontap-nvmetcp (1.3-2) stable; urgency=medium
     also set on the VM's consistency group, so both fired and the disk was
     snapshotted twice (until a best-effort reconcile cleared the volume, and
     permanently in any path where it did not). Member volumes are now created
-    with policy 'none' — the consistency group is the sole owner of the
-    scheduled-snapshot policy — and the snapshot reserve is sized from whether
+    with policy 'none' - the consistency group is the sole owner of the
+    scheduled-snapshot policy - and the snapshot reserve is sized from whether
     a schedule is configured. Verified live on PVE 9.1 / ONTAP 9.17.1.
 
  -- Nicolas I. (McKay1717) <https://github.com/McKay1717>  Tue, 16 Jun 2026 12:00:00 +0200
@@ -30,8 +332,8 @@ pve-storage-ontap-nvmetcp (1.3-2) stable; urgency=medium
 pve-storage-ontap-nvmetcp (1.3-1) stable; urgency=medium
 
   * feat: cluster-wide per-VM locking (pmxcfs, keyed SVM+VMID) around all
-    consistency-group mutations — snapshot create/rollback/delete, membership
-    changes, CG cleanup, cross-VM disk moves, policy reconcile — closing the
+    consistency-group mutations - snapshot create/rollback/delete, membership
+    changes, CG cleanup, cross-VM disk moves, policy reconcile - closing the
     cross-node races (lost backup snapshots, duplicate same-named snapshots,
     disks stranded outside their CG).
   * feat: snapshot integrity guards. CG snapshots are only taken/restored
@@ -41,14 +343,14 @@ pve-storage-ontap-nvmetcp (1.3-1) stable; urgency=medium
     deleting a PVE snapshot removes all same-named ONTAP snapshots (CG and
     per-volume); SVM-scoped async (202) results are verified by polling, and
     snapshot creation fails loudly when unconfirmed.
-  * feat: VM starts and migrations survive a management-API outage — path()
+  * feat: VM starts and migrations survive a management-API outage - path()
     consults a local namespace->device cache (UUID-matched against live
     sysfs) before any REST call; the NVMe portal list is cached per daemon
     lifetime so activation costs no REST round-trip.
-  * feat: capacity awareness — allocations that obviously cannot fit are
+  * feat: capacity awareness - allocations that obviously cannot fit are
     refused upfront; status() warns when a FlexVol passes 90% of its autosize
     ceiling, before ONTAP takes the namespace offline.
-  * feat: hourly stranded-object sweep in activate_storage — warns about
+  * feat: hourly stranded-object sweep in activate_storage - warns about
     namespace-less FlexVols left by interrupted allocations and base volumes
     missing their pve_base snapshot; reaps empty consistency groups
     (snapshots included) under the per-VM lock.
@@ -61,9 +363,9 @@ pve-storage-ontap-nvmetcp (1.3-1) stable; urgency=medium
     default (admin-recoverable for the retention period); the new
     force_delete option restores immediate deletion. Note: a parked FlexClone
     pins its base image until purged/expired.
-  * changed: path() fails loudly — an ONTAP-offline namespace is named, a
+  * changed: path() fails loudly - an ONTAP-offline namespace is named, a
     not-yet-visible device is awaited with backoff then fails with a clear
-    fabric error — instead of returning the /dev/ontap-nvme-pending
+    fabric error - instead of returning the /dev/ontap-nvme-pending
     placeholder. New SVM-scoped storages require svm_capacity at add time.
   * fix: cross-node CG create race converges on the winner's CG; pvesm
     remove refuses to delete secrets while volumes still exist on ONTAP;
@@ -162,7 +464,7 @@ pve-storage-ontap-nvmetcp (1.0-4) stable; urgency=medium
     'shared 1' directive in storage.cfg and treated the storage as
     node-local.
   * feat: force shared=1 by default in plugindata(). ONTAP NVMe/TCP
-    storage is inherently shared — all cluster nodes connect to the
+    storage is inherently shared - all cluster nodes connect to the
     same namespaces via NVMe-oF/TCP fabric. Admin can still restrict
     access per-node with 'nodes' property.
 
@@ -170,7 +472,7 @@ pve-storage-ontap-nvmetcp (1.0-4) stable; urgency=medium
 
 pve-storage-ontap-nvmetcp (1.0-3) stable; urgency=high
 
-  * fix: ONTAP REST API pagination — follow _links.next across all
+  * fix: ONTAP REST API pagination - follow _links.next across all
     paginated responses. list_images was limited to 20 records,
     causing volumes to be invisible when SVM had >20 objects.
   * fix: implement clone_image (full clone via dd between NVMe devices)
@@ -179,18 +481,18 @@ pve-storage-ontap-nvmetcp (1.0-3) stable; urgency=high
     Paths from nvme-cli JSON, sysfs, and config were tainted, causing
     "Insecure dependency in exec" errors during clone/qemu-img operations.
   * fix: untaint NVMe/TCP portal addresses from ONTAP API and config.
-  * fix: ONTAP version requirement 9.18+ → 9.10.1+ in control.in
+  * fix: ONTAP version requirement 9.18+ to 9.10.1+ in control.in
     and Api.pm (9.18 does not exist).
   * fix: missing \n on die in on_add_hook error path.
   * fix: URI escaping on vol_name, cg_name, subsystem_name in API
-    query strings — prevents malformed HTTP requests with special
+    query strings - prevents malformed HTTP requests with special
     characters in storage_prefix.
   * fix: removed unused imports (get_standard_option, trim).
   * feat: force discard=unmap and detect-zeroes=unmap at QEMU
-    blockdev layer — automatic thin reclaim on ONTAP.
-  * feat: verify_ssl property — TLS certificate verification for
+    blockdev layer - automatic thin reclaim on ONTAP.
+  * feat: verify_ssl property - TLS certificate verification for
     ONTAP management connections (default: off).
-  * feat: debug property — configurable debug logging (0/1/2)
+  * feat: debug property - configurable debug logging (0/1/2)
     output to syslog via pvedaemon journal.
   * doc: added SECURITY.md, GitHub issue templates.
 

@@ -35,7 +35,7 @@ use URI::Escape;
 # session request-statistics show-by-application') and its audit log shows
 # the header, so the plugin's requests can be told from other clients of the
 # same account. t/api_client_app.t keeps it equal to the package version.
-my $CLIENT_APP = 'pve-storage-ontap-nvmetcp/1.3-3';
+my $CLIENT_APP = 'pve-storage-ontap-nvmetcp/1.4-8';
 
 # HTTP inactivity timeout (seconds without a byte from ONTAP)
 my $DEFAULT_TIMEOUT = 30;
