@@ -2,7 +2,18 @@ Package: pve-storage-ontap-nvmetcp
 Version: @@VERSION@@-@@PKGRELEASE@@
 Architecture: @@ARCH@@
 Maintainer: Nicolas I. (McKay1717) <https://github.com/McKay1717>
-Depends: perl, libpve-storage-perl, libjson-perl, libwww-perl, liburi-perl, nvme-cli
+Depends: perl,
+ libpve-storage-perl (>= 9.0.2),
+ libhttp-date-perl,
+ libhttp-message-perl,
+ libio-socket-ssl-perl,
+ libjson-perl,
+ liblwp-protocol-https-perl,
+ liburi-perl,
+ keyutils,
+ libwww-perl,
+ nvme-cli
+Suggests: ktls-utils
 Section: admin
 Priority: optional
 Homepage: https://github.com/McKay1717
@@ -13,4 +24,7 @@ Description: Proxmox VE storage plugin for NetApp ONTAP NVMe/TCP
  Architecture: 1 VM disk = 1 NVMe namespace = 1 FlexVol volume.
  Multi-disk VMs use ONTAP consistency groups for atomic snapshots.
  .
- Requires ONTAP 9.10.1+ and PVE 9.x (storage APIVER 12-15).
+ Requires ONTAP 9.10.1+ and Proxmox VE 9 (storage APIVER 12-16).
+ Atomic multi-disk snapshots need ONTAP 9.12.1+, NVMe in-band
+ authentication (DH-HMAC-CHAP) 9.14+, and NVMe/TCP-TLS 9.16+ with
+ tlshd (ktls-utils) on the node.

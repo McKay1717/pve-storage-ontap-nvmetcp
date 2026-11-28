@@ -1,14 +1,121 @@
 #!/bin/sh
 set -e
 
+# The PVE daemons pick up a new version of this plugin through a dpkg
+# trigger, not through restarts from here. debian/triggers activates
+# 'pve-api-updates', as libpve-storage-perl and qemu-server do. Later in the
+# same dpkg run, pve-manager answers it with a reload-or-try-restart of
+# pvedaemon, pvestatd, pveproxy, spiceproxy and pvescheduler, and
+# pve-ha-manager does the same for pve-ha-lrm and pve-ha-crm. (pve-manager's
+# file trigger on /usr/share/perl5/PVE fires for this package's files too.)
+#
+# A reload loads the new plugin code in all five pve-manager daemons, so none
+# is restarted here, pvestatd included. Their units' ExecReload,
+# '<daemon> restart', only sends SIGHUP. PVE::Daemon answers it by exec'ing
+# the daemon again (restart_daemon), under the same PID, which reads every
+# module from disk anew. pvestatd's hup() only flags the request: its status
+# loop re-execs once the update cycle in progress has ended. A reload also
+# leaves running tasks alone, whereas the 'systemctl restart' of earlier
+# versions of this script killed the tasks of pvedaemon's workers.
+#
+# pve-ha-lrm, which runs HA starts and migrations, has no reload:
+# pve-ha-manager restarts it, and its stop waits for the HA operations in
+# progress. Until it is back, those run the old plugin code.
+
+PKG=pve-storage-ontap-nvmetcp
+
+# Does PVE::Storage still load, and with the 'ontapnvme' type registered? Its
+# loader only warns about a plugin that fails to load, and the node then
+# loses this storage type; it dies altogether when two plugins define a
+# property differently. -T as pvedaemon, pveproxy and spiceproxy run; it
+# also keeps PERL5LIB out, so what is checked is what the daemons will load.
+#
+# When it fails, configure fails, which cannot hold the triggers back: dpkg
+# activated them when it unpacked the files. A daemon whose ExecReload helper
+# cannot load PVE::Storage is never signalled, though, and keeps running.
+load_check() {
+    timeout 60 perl -T -e \
+        'use PVE::Storage; PVE::Storage::Plugin->lookup("ontapnvme");' 2>&1
+}
+
+# Packages built before 1.4-1 recorded the builder's user as the owner of
+# their files and directories (uid and gid 1000 for the published 1.3-3), with
+# group write. Installing this package replaces the files, but dpkg leaves the
+# owner and mode of a directory that already exists as they are: that user
+# could still put its own modules in place of the ones the PVE daemons load
+# as root. The package's directories are given back to root, without write
+# access for group and others. /usr/share/perl5/PVE/Storage/Custom also holds
+# other plugins: only the directory itself changes, not what is in it.
+repair_dirs() {
+    for d in "${DPKG_ROOT:-}/usr/share/perl5/PVE/Storage/Custom" \
+             "${DPKG_ROOT:-}/usr/share/perl5/PVE/Storage/OntapNvmeTcp" \
+             "${DPKG_ROOT:-}/usr/share/doc/$PKG"; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        was=$(stat -c '%u:%g %a' "$d")
+        if [ "${was% *}" != 0:0 ] || [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; then
+            if chown root:root "$d" && chmod go-w "$d"; then
+                echo "$PKG: $d was $was, now $(stat -c '%u:%g %a' "$d")"
+            else
+                echo "$PKG: WARNING: could not give $d back to root (it is $was)" >&2
+            fi
+        fi
+    done
+}
+
 if [ "$1" = "configure" ]; then
-    # reload storage plugin registry
-    if systemctl is-active --quiet pvedaemon.service 2>/dev/null; then
-        systemctl restart pvedaemon.service || true
+    repair_dirs
+    rc=0
+    out=$(load_check) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 124 ]; then
+            out="${out:+$out
+}(no answer within 60 seconds)"
+        fi
+        undo="remove this package"
+        if [ -n "$2" ]; then
+            undo="reinstall the previous version (${PKG}_${2}_all.deb)"
+        fi
+        cat >&2 <<EOF
+
+########################################################################
+ERROR: $PKG: with this version, PVE::Storage
+does not load, or does not register the 'ontapnvme' storage type:
+
+$out
+
+A "duplicate property" error names a property that another storage
+plugin in /usr/share/perl5/PVE/Storage/Custom defines as well.
+Nothing is restarted by this script, but the dpkg trigger still runs:
+it reloads the PVE daemons and restarts pve-ha-lrm with the files now on
+disk. A daemon that cannot load PVE::Storage again keeps its old code;
+everything else, new qm, pvesm and vzdump commands included, fails or
+runs without the 'ontapnvme' type.
+Until this is fixed, change no storage from this node (pvesm add, set
+or remove, or Datacenter > Storage in a GUI served by it): a node that
+does not know the 'ontapnvme' type writes /etc/pve/storage.cfg without
+those storages, for the whole cluster.
+Fix the error above and run 'dpkg --configure -a', or
+$undo.
+########################################################################
+
+EOF
+        # leave the package half-configured: apt reports the failure, and a
+        # rollout across the cluster stops at this node
+        exit 1
     fi
-    if systemctl is-active --quiet pvestatd.service 2>/dev/null; then
-        systemctl restart pvestatd.service || true
-    fi
+
+    cat <<EOF
+$PKG: the PVE daemons load this version
+when dpkg runs the pve-api-updates trigger, no restart needed.
+pve-ha-lrm runs the previous one until pve-ha-manager has restarted it,
+after the HA operations in progress.
+Install the same version on every node of the cluster, including nodes
+left out of a storage's 'nodes', before adding or changing an ontapnvme
+storage: a node without the plugin drops the ontapnvme storages from
+/etc/pve/storage.cfg whenever it writes that file.
+EOF
 fi
 
 #DEBHELPER#
+
+exit 0
